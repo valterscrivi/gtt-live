@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>GTT Live GPS</title>
+    <script>
+        const cdn = "https://" + "unpkg.com" + "/leaflet@1.9.4/dist/";
+        document.write('<link rel="stylesheet" href="' + cdn + 'leaflet.css" />');
+        document.write('<script src="' + cdn + 'leaflet.js"><\/script>');
+    </script>
+    <style>
+        body { margin: 0; font-family: sans-serif; }
+        #map { height: 100vh; width: 100vw; }
+        
+        .pannello-filtro {
+            position: absolute; top: 12px; right: 12px; z-index: 1000;
+            background: white; padding: 10px 12px; border-radius: 10px;
+            box-shadow: 0 3px 10px rgba(0,0,0,0.3);
+            display: flex; flex-direction: column; gap: 6px; width: 210px;
+        }
+        .riga-input { display: flex; gap: 5px; }
+        #filtroLinea {
+            width: 100%; padding: 6px 8px; border: 1px solid #ccc;
+            border-radius: 6px; font-size: 15px; text-transform: uppercase;
+        }
+        #btnReset {
+            background: #e0e0e0; border: none; border-radius: 6px;
+            padding: 0 10px; font-weight: bold; cursor: pointer;
+        }
+        #btnCentra {
+            background: #007bff; color: white; border: none; border-radius: 6px;
+            padding: 7px; font-size: 13px; font-weight: bold; cursor: pointer;
+        }
+        #contatore { font-size: 12px; color: #444; }
+
+        .veicolo-wrapper { position: relative; width: 32px; height: 32px; }
+        .badge-linea {
+            position: absolute; top: 2px; left: 2px;
+            width: 24px; height: 24px;
+            background: #003366; color: #ffcc00; font-weight: bold;
+            border: 2px solid white; border-radius: 50%;
+            text-align: center; line-height: 24px; font-size: 11px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.4);
+            z-index: 2;
+        }
+        .freccia-rotante {
+            position: absolute; top: 0; left: 0;
+            width: 32px; height: 32px; z-index: 1;
+        }
+        .freccia-punta {
+            width: 0; height: 0;
+            border-left: 6px solid transparent;
+            border-right: 6px solid transparent;
+            border-bottom: 10px solid #ff2a2a;
+            margin: -6px auto 0 auto;
+        }
+        .pallino-utente {
+            background: #007bff; border: 3px solid white; border-radius: 50%;
+            box-shadow: 0 0 8px rgba(0, 123, 255, 0.9);
+        }
+        .stima-box {
+            margin-top: 6px; padding-top: 6px; border-top: 1px solid #eee;
+            font-weight: bold;
+        }
+        .in-avvicinamento { color: #0b7a28; }
+        .in-allontanamento { color: #c92a2a; }
+        .direzione-neutra { color: #0056b3; }
+    </style>
+</head>
+<body>
+    <div class="pannello-filtro">
+        <div class="riga-input">
+            <input type="text" id="filtroLinea" placeholder="Es. 43, 5, 4..." />
+            <button id="btnReset" title="Mostra tutte">✕</button>
+        </div>
+        <button id="btnCentra">🎯 La mia posizione</button>
+        <div id="contatore">Caricamento mezzi...</div>
+    </div>
+
+    <div id="map"></div>
+
+    <script>
+        window.addEventListener('load', () => {
+            const map = L.map('map', { closePopupOnClick: true }).setView([45.035, 7.58], 13);
+            
+            const tileUrl = "https://server." + "arcgisonline.com" + "/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+            L.tileLayer(tileUrl, {
+                attribution: '© Esri © OpenStreetMap',
+                maxZoom: 19
+            }).addTo(map);
+
+            let markersLayer = L.layerGroup().addTo(map);
+            let mappaMarker = {};
+            let matricolaAperta = null;
+            let timerChiusuraPopup = null;
+            let tuttiIVeicoli = [];
+            let storicoPosizioni = {};
+            let markerUtente = null, cerchioPrecisione = null, ultimaPosUtente = null;
+            let primoCentramentoFatto = false;
+
+            const URL_PROXY = "https://" + "proxy.busone.app" + "/gtt/gtfs-rt/vehicle-positions.json";
+
+            const inputFiltro = document.getElementById('filtroLinea');
+            const btnReset = document.getElementById('btnReset');
+            const btnCentra = document.getElementById('btnCentra');
+            const contatore = document.getElementById('contatore');
+
+            inputFiltro.value = localStorage.getItem('gtt_filtro') || '';
+
+            map.on('popupopen', (e) => {
+                if (timerChiusuraPopup) {
+                    clearTimeout(timerChiusuraPopup);
+                }
+                if (e.popup._source && e.popup._source.options.matricola) {
+                    matricolaAperta = e.popup._source.options.matricola;
+                }
+                timerChiusuraPopup = setTimeout(() => {
+                    map.closePopup();
+                }, 3000);
+            });
+
+            map.on('popupclose', (e) => {
+                if (timerChiusuraPopup) {
+                    clearTimeout(timerChiusuraPopup);
+                    timerChiusuraPopup = null;
+                }
+                if (e.popup._source && e.popup._source.options.matricola === matricolaAperta) {
+                    matricolaAperta = null;
+                }
+            });
+
+            function calcolaAngolo(lat1, lon1, lat2, lon2) {
+                const rad = Math.PI / 180;
+                const phi1 = lat1 * rad, phi2 = lat2 * rad;
+                const dLambda = (lon2 - lon1) * rad;
+                const y = Math.sin(dLambda) * Math.cos(phi2);
+                const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+                return ((Math.atan2(y, x) / rad) + 360) % 360;
+            }
+
+            function differenzaAngolare(angolo1, angolo2) {
+                let diff = Math.abs(angolo1 - angolo2) % 360;
+                return diff > 180 ? 360 - diff : diff;
+            }
+
+            function calcolaStimaArrivo(v) {
+                if (!ultimaPosUtente) {
+                    return { testo: "Attiva il GPS per la stima", classe: "direzione-neutra" };
+                }
+
+                const [latUtente, lonUtente] = ultimaPosUtente;
+                const R = 6371;
+                const rad = Math.PI / 180;
+                const dLat = (latUtente - v.lat) * rad;
+                const dLon = (lonUtente - v.lon) * rad;
+
+                const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                          Math.cos(v.lat * rad) * Math.cos(latUtente * rad) *
+                          Math.sin(dLon / 2) * Math.sin(dLon / 2);
+                const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+                const distanzaAriaKm = R * c;
+
+                const distanzaStradaleKm = distanzaAriaKm * 1.3;
+                const minuti = Math.round((distanzaStradaleKm / 18) * 60);
+
+                const distTesto = distanzaStradaleKm < 1 
+                    ? `${Math.round(distanzaStradaleKm * 1000)} m` 
+                    : `${distanzaStradaleKm.toFixed(1)} km`;
+
+                if (v.angolo !== null) {
+                    const angoloVersoUtente = calcolaAngolo(v.lat, v.lon, latUtente, lonUtente);
+                    const scarto = differenzaAngolare(v.angolo, angoloVersoUtente);
+
+                    if (scarto > 105 && distanzaAriaKm > 0.1) {
+                        return {
+                            testo: `↩️ Si sta allontanando (~${distTesto})`,
+                            classe: "in-allontanamento"
+                        };
+                    }
+
+                    if (scarto <= 75) {
+                        const tempoStr = minuti <= 1 ? `In arrivo (~${distTesto})` : `Circa ${minuti} min (~${distTesto})`;
+                        return {
+                            testo: `↘️ In avvicinamento: ${tempoStr}`,
+                            classe: "in-avvicinamento"
+                        };
+                    }
+                }
+
+                const tempoGenerico = minuti <= 1 ? `~${distTesto} (dir. incerta)` : `~${minuti} min (~${distTesto}, dir. incerta)`;
+                return {
+                    testo: `⏱️ ${tempoGenerico}`,
+                    classe: "direzione-neutra"
+                };
+            }
+
+            function avviaGpsUtente() {
+                if (!("geolocation" in navigator)) return;
+                navigator.geolocation.watchPosition(
+                    (pos) => {
+                        const { latitude: lat, longitude: lon, accuracy: acc } = pos.coords;
+                        ultimaPosUtente = [lat, lon];
+                        if (!markerUtente) {
+                            const iconaUtente = L.divIcon({ className: 'pallino-utente', iconSize: [16, 16] });
+                            markerUtente = L.marker([lat, lon], { icon: iconaUtente, zIndexOffset: 1000 })
+                                .bindPopup("Tu sei qui", { autoPan: false }).addTo(map);
+                            cerchioPrecisione = L.circle([lat, lon], {
+                                radius: acc, color: '#007bff', fillColor: '#007bff', fillOpacity: 0.15, weight: 1
+                            }).addTo(map);
+                        } else {
+                            markerUtente.setLatLng([lat, lon]);
+                            cerchioPrecisione.setLatLng([lat, lon]);
+                            cerchioPrecisione.setRadius(acc);
+                        }
+                        if (!primoCentramentoFatto) {
+                            map.setView([lat, lon], 15);
+                            primoCentramentoFatto = true;
+                        }
+                        disegnaMappa();
+                    },
+                    (err) => console.warn("GPS:", err.message),
+                    { enableHighAccuracy: true, maximumAge: 10000, timeout: 10000 }
+                );
+            }
+
+            btnCentra.addEventListener('click', () => {
+                if (ultimaPosUtente) map.setView(ultimaPosUtente, 16);
+                else alert("Attiva il GPS e consenti l'accesso alla posizione al browser.");
+            });
+
+            function disegnaMappa() {
+                const testo = inputFiltro.value.trim().toUpperCase();
+                localStorage.setItem('gtt_filtro', testo);
+                
+                const lineeScelte = testo === "" ? [] : testo.split(',').map(s => s.trim()).filter(s => s !== "");
+                const filtrati = lineeScelte.length === 0
+                    ? tuttiIVeicoli
+                    : tuttiIVeicoli.filter(v => lineeScelte.includes(v.linea.toUpperCase()));
+
+                const matricoleAttive = new Set();
+
+                filtrati.forEach(v => {
+                    matricoleAttive.add(v.matricola);
+
+                    const frecciaHtml = v.angolo !== null 
+                        ? `<div class="freccia-rotante" style="transform: rotate(${v.angolo}deg);"><div class="freccia-punta"></div></div>` 
+                        : '';
+
+                    const icon = L.divIcon({
+                        className: '',
+                        html: `<div class="veicolo-wrapper">${frecciaHtml}<div class="badge-linea">${v.linea}</div></div>`,
+                        iconSize: [32, 32],
+                        iconAnchor: [16, 16]
+                    });
+
+                    const stato = v.inMovimento ? "In movimento" : "Fermo / Capolinea";
+                    const stima = calcolaStimaArrivo(v);
+                    const popupHtml = `
+                        <b>Linea ${v.linea}</b><br>
+                        Stato: ${stato}<br>
+                        Mezzo: ${v.matricola}<br>
+                        Aggiornato: ${v.orario}
+                        <div class="stima-box ${stima.classe}">${stima.testo}</div>
+                    `;
+
+                    if (mappaMarker[v.matricola]) {
+                        const markerEsistente = mappaMarker[v.matricola];
+                        markerEsistente.setLatLng([v.lat, v.lon]);
+                        markerEsistente.setIcon(icon);
+                        markerEsistente.setPopupContent(popupHtml);
+                    } else {
+                        const nuovoMarker = L.marker([v.lat, v.lon], {
+                            icon: icon,
+                            matricola: v.matricola
+                        })
+                        .bindPopup(popupHtml, { autoPan: false })
+                        .addTo(markersLayer);
+
+                        mappaMarker[v.matricola] = nuovoMarker;
+                    }
+                });
+
+                Object.keys(mappaMarker).forEach(mat => {
+                    if (!matricoleAttive.has(mat)) {
+                        markersLayer.removeLayer(mappaMarker[mat]);
+                        delete mappaMarker[mat];
+                        if (matricolaAperta === mat) matricolaAperta = null;
+                    }
+                });
+
+                contatore.textContent = `Mezzi mostrati: ${filtrati.length} su ${tuttiIVeicoli.length}`;
+            }
+
+            async function aggiornaPosizioni() {
+                try {
+                    const res = await fetch(URL_PROXY);
+                    const json = await res.json();
+                    const entities = json.entity || [];
+                    
+                    const nuoviVeicoli = [];
+                    entities.forEach(ent => {
+                        if (!ent.vehicle || !ent.vehicle.position) return;
+                        const v = ent.vehicle;
+                        const lat = v.position.latitude;
+                        const lon = v.position.longitude;
+                        if (!lat || !lon || (lat === 0 && lon === 0)) return;
+
+                        const rawRoute = (v.trip && (v.trip.route_id || v.trip.routeId)) || "?";
+                        const linea = String(rawRoute).replace(/U$/, '');
+                        
+                        const rawId = (v.vehicle && v.vehicle.id) || "?";
+                        const matricola = String(rawId).replace(/U$/, '');
+                        
+                        const ts = v.timestamp ? new Date(Number(v.timestamp) * 1000).toLocaleTimeString('it-IT') : "";
+
+                        let angolo = v.position.bearing || null;
+                        let inMovimento = false;
+
+                        if (storicoPosizioni[matricola]) {
+                            const [oldLat, oldLon, oldAngolo] = storicoPosizioni[matricola];
+                            if (Math.abs(lat - oldLat) > 0.0001 || Math.abs(lon - oldLon) > 0.0001) {
+                                inMovimento = true;
+                                if (!angolo) angolo = calcolaAngolo(oldLat, oldLon, lat, lon);
+                            } else if (!angolo) {
+                                angolo = oldAngolo;
+                            }
+                        }
+                        storicoPosizioni[matricola] = [lat, lon, angolo];
+
+                        nuoviVeicoli.push({ linea, matricola, lat, lon, orario: ts, angolo, inMovimento });
+                    });
+
+                    tuttiIVeicoli = nuoviVeicoli;
+                    disegnaMappa();
+                } catch (err) {
+                    contatore.textContent = "Errore rete o proxy temporaneamente offline";
+                }
+            }
+
+            inputFiltro.addEventListener('input', disegnaMappa);
+            btnReset.addEventListener('click', () => { inputFiltro.value = ''; disegnaMappa(); });
+
+            avviaGpsUtente();
+            aggiornaPosizioni();
+            setInterval(aggiornaPosizioni, 15000);
+        });
+    </script>
+</body>
+</html>
